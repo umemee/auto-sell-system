@@ -95,15 +95,10 @@ class Config(metaclass=ConfigMeta):
     RISK_PRICE_BAND_MIN = 5.0
     RISK_PRICE_BAND_MAX = 10.0
     
-    # 3. 손절 종목 재진입 차단 활성화
+    # 3. 손절 종목 재진입 차단 활성화 (백테스트 139일 검증 기준: EMA 손절만 60일 TTL 쿨다운, 구버전 29종목 제거)
     BLOCK_PREVIOUS_LOSS_TICKERS = True
-    # 💡 2026-06~08 실전 매매 기록 기반 추출된 29개 손절 종목 초기 리스트
-    INITIAL_LOSS_TICKERS = [
-        'AQB', 'BEEM', 'BGMS', 'BNRG', 'CAPR', 'CGTL', 'CIIT', 'CRE', 
-        'CYCU', 'DSY', 'DXST', 'FCUV', 'HIHO', 'ILLR', 'JLHL', 'KUST', 
-        'LNAI', 'LRHC', 'MASK', 'MGRX', 'NCRA', 'NIVF', 'RUBI', 'STKH', 
-        'SVRE', 'TDTH', 'UPC', 'VIVS', 'YXT'
-    ]
+    LOSS_BLACKLIST_TTL_DAYS = 60
+    INITIAL_LOSS_TICKERS = []
     # ==========================================
     # ⚙️ [전략 파라미터 고도화] (2026 프로덕션 골든스팟 동결)
     # ==========================================

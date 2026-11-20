@@ -613,9 +613,9 @@ def main():
                             if result:
                                 bot.send_message(result['msg'])
             
-                                # 🛑 손절 발생 즉시 3중 필터 블랙리스트에 추가 (백테스트 패리티: EMA 전략 손절일 경우만 영구 블랙리스트 등록)
+                                # 🛑 손절 발생 즉시 3중 필터 블랙리스트에 추가 (백테스트 패리티: EMA 전략 손절일 경우만 60일 TTL 블랙리스트 등록)
                                 if trade_pnl < 0 and not is_alpha_pos:
-                                    risk_filter.register_trade_result(ticker, trade_pnl, reason=reason)
+                                    risk_filter.register_trade_result(ticker, trade_pnl, reason=reason, event_time_et=now)
                                 
                                 if ticker in active_candidates:
                                     del active_candidates[ticker]
