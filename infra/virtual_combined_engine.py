@@ -53,7 +53,7 @@ class AlphaLiveAdapter:
         self.a01_late_paths = ("A", "C", "D")
         self.a02_or_window_bars = 10
         self.a02_max_range_pct = 4.00
-        self.tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.035)
+        self.tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.040)
         self.sl_pct = getattr(Config, 'ALPHA_SL_PCT', -0.10)
         self.max_hold_min = getattr(Config, 'ALPHA_TIME_CUT_MINUTES', 45)
         
@@ -406,7 +406,7 @@ class AlphaLiveAdapter:
         return None
 
     def check_exit(self, ticker: str, position: Dict[str, Any], current_price: float, now_time: datetime.datetime) -> Optional[Dict[str, Any]]:
-        """Alpha 포지션 청산 조건 확인 (익절 +3.5%, 손절 -10.0%, 타임컷)"""
+        """Alpha 포지션 청산 조건 확인 (익절 ALPHA_TP_PCT, 손절 -10.0%, 타임컷)"""
         entry_price = position.get('entry_price', 0.0)
         if entry_price <= 0:
             return None
@@ -757,7 +757,8 @@ class VirtualCombinedEngine:
                     )
                     continue
 
-                size = available
+                alpha_max_frac = float(getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5))
+                size = min(available, alpha_max_frac)
                 alloc_dollar = self.total_equity * size
                 qty = int(alloc_dollar // p_entry) if p_entry > 0 else 0
 

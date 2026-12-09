@@ -197,8 +197,9 @@ class RealOrderManager:
                     'strategy_name': strat_name,
                     'alpha_id': signal.get('alpha_id', ''),
                     'time_cut_minutes': signal.get('time_cut_minutes', signal.get('max_hold_min', getattr(Config, 'ALPHA_TIME_CUT_MINUTES', 45) if strat_name == 'ALPHA' else 0)),
-                    'tp_pct': signal.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.035) if strat_name == 'ALPHA' else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)),
+                    'tp_pct': signal.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.040) if strat_name == 'ALPHA' else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)),
                     'sl_pct': signal.get('sl_pct', getattr(Config, 'ALPHA_SL_PCT', -0.10) if strat_name == 'ALPHA' else -0.10),
+                    'capital_frac': cap_frac if cap_frac is not None else (getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5) if strat_name == 'ALPHA' else (1.0 / max(1, getattr(portfolio, 'MAX_SLOTS', 2)))),
                     'type': 'BUY',
                     'time': datetime.datetime.now()
                 })
@@ -212,7 +213,7 @@ class RealOrderManager:
                 mode_str = "[SHADOW]" if env_mode == 'DUAL_SHADOW' else "[REAL]"
 
             is_alpha_strat = (strat_name == 'ALPHA')
-            tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.035) if is_alpha_strat else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
+            tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.040) if is_alpha_strat else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
             target_price = round_price(entry_guess * (1.0 + tp_pct)) if entry_guess > 0 else 0.0
 
             from infra.utils import format_buy_fill_message
@@ -306,8 +307,8 @@ class RealOrderManager:
 
     def check_alpha_exit(self, position: dict, current_price: float, now_time: datetime.datetime = None):
         """
-        [알파 전략 전용 실시간 청산 감시 엔진] (지시 9)
-        1. 익절: +3.5% 도달 시 매도 집행 (TARGET_PROFIT_0.035)
+        [알파 전략 전용 실시간 청산 감시 엔진] (지시 9 / 2026-12-09 S4)
+        1. 익절: ALPHA_TP_PCT(기본 +4.0%) 도달 시 매도 집행 (TARGET_PROFIT_{tp:.3f})
         2. 손절: -10.0% 이탈 시 시장가 손절 집행 (STOP_LOSS_0.10)
         3. 타임컷: 진입 시각으로부터 45분 경과 시 시장가 청산 집행 (TIME_CUT_45M)
         """
@@ -318,14 +319,14 @@ class RealOrderManager:
             return None
 
         pnl_pct = round((current_price - entry_price) / entry_price, 6)
-        tp_target = position.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.035))
-        sl_target = position.get('sl_pct', getattr(Config, 'ALPHA_SL_PCT', -0.10))
+        tp_target = float(position.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.040)))
+        sl_target = float(position.get('sl_pct', getattr(Config, 'ALPHA_SL_PCT', -0.10)))
 
-        # (1) 익절 +3.5%
+        # (1) 익절 (기본 +4.0%)
         if pnl_pct >= tp_target:
             return {
                 'type': 'SELL',
-                'reason': 'TARGET_PROFIT_0.035',
+                'reason': f'TARGET_PROFIT_{tp_target:.3f}',
                 'price': current_price,
                 'pnl_pct': pnl_pct
             }
@@ -396,7 +397,7 @@ class RealOrderManager:
         strat_name = position.get('strategy_name', position.get('strategy', 'EMA'))
         is_pure_paper = getattr(Config, 'IS_PURE_PAPER', self.is_paper)
         is_alpha_paper = (strat_name == 'ALPHA' and getattr(Config, 'ALPHA_TRADING_MODE', 'LIVE').upper() == 'PAPER')
-        is_tp_reason = reason in ["TAKE_PROFIT", "TARGET_PROFIT_0.035"]
+        is_tp_reason = (reason == "TAKE_PROFIT" or str(reason).startswith("TARGET_PROFIT"))
 
         if not (is_pure_paper or is_alpha_paper):
             if is_tp_reason:

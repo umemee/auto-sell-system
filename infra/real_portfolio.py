@@ -177,8 +177,9 @@ class RealPortfolio:
                             'alpha_id': restored_meta.get('alpha_id', ''),
                             'target_price': restored_meta.get('target_price', 0.0),
                             'time_cut_minutes': restored_meta.get('time_cut_minutes', 45 if strat_name == 'ALPHA' else 0),
-                            'tp_pct': restored_meta.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.035) if strat_name == 'ALPHA' else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)),
+                            'tp_pct': restored_meta.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.040) if strat_name == 'ALPHA' else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)),
                             'sl_pct': restored_meta.get('sl_pct', -0.10),
+                            'capital_frac': restored_meta.get('capital_frac', getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5) if strat_name == 'ALPHA' else (1.0 / max(1, self.MAX_SLOTS))),
                             'exchange': item.get('exchange') or restored_meta.get('exchange', 'NASD')
                         }
                     
@@ -506,36 +507,44 @@ class RealPortfolio:
             
         return recovered_count
 
+    def _get_used_capital_frac(self):
+        """현재 보유 포지션들이 점유 중인 총 자본 비율(0.0 ~ 1.0) 산출"""
+        alpha_max_frac = float(getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5))
+        ema_slot = 1.0 / max(1, self.MAX_SLOTS)
+        used_frac = 0.0
+        for p in self.positions.values():
+            is_alpha = (p.get('strategy') == 'ALPHA' or p.get('strategy_name') == 'ALPHA')
+            default_frac = alpha_max_frac if is_alpha else ema_slot
+            used_frac += float(p.get('capital_frac', default_frac))
+        return used_frac
+
     def has_open_slot(self, strategy=None):
         """
-        [공유자본풀 슬롯 및 단일 슬롯 가드]
-        - Alpha: 단일 슬롯. 이미 Alpha 보유 중이거나 EMA가 2슬롯 사용 중이면 진입 불가.
-        - EMA: 슬롯 0.5. Alpha 보유 중(가용자본 0)이거나 EMA가 2슬롯 사용 중이면 진입 불가.
-        - strategy 미지정: Alpha 보유 중이면 진입 불가, 아니면 전체 슬롯 개수 확인.
+        [공유자본풀 슬롯 및 대칭 50:50 슬롯 가드 (2026-12-09 S4)]
+        - EMA: 슬롯 0.5 고정. 가용자본 >= 0.5이면 Alpha 보유 중에도 동시 진입 가능.
+        - Alpha: 최대 ALPHA_MAX_CAPITAL_FRAC(기본 0.5). 가용자본이 남아 있고 MAX_SLOTS 미만이면 진입 가능.
+          (ALPHA_MAX_CAPITAL_FRAC >= 1.0인 경우 기존 단일 슬롯 100% 스윕 호환 유지)
         """
+        alpha_max_frac = float(getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5))
+        ema_slot = 1.0 / max(1, self.MAX_SLOTS)
         has_alpha = any(
             p.get('strategy') == 'ALPHA' or p.get('strategy_name') == 'ALPHA'
             for p in self.positions.values()
         )
-        ema_count = sum(
-            1 for p in self.positions.values()
-            if p.get('strategy') != 'ALPHA' and p.get('strategy_name') != 'ALPHA'
-        )
+        available = max(0.0, 1.0 - self._get_used_capital_frac())
 
         if strategy == 'ALPHA':
-            if has_alpha:
+            if alpha_max_frac >= 1.0 - 1e-9 and has_alpha:
                 return False
-            return ema_count < self.MAX_SLOTS
+            return available > 1e-4 and len(self.positions) < self.MAX_SLOTS
 
         if strategy == 'EMA':
-            if has_alpha:
-                return False
-            return ema_count < self.MAX_SLOTS
+            return available >= ema_slot - 1e-9 and len(self.positions) < self.MAX_SLOTS
 
         # strategy 미지정 (하위 호환)
-        if has_alpha:
+        if alpha_max_frac >= 1.0 - 1e-9 and has_alpha:
             return False
-        return len(self.positions) < self.MAX_SLOTS
+        return available >= min(ema_slot, alpha_max_frac) - 1e-9 and len(self.positions) < self.MAX_SLOTS
 
     def is_holding(self, ticker):
         """특정 종목 보유 여부"""
@@ -591,11 +600,13 @@ class RealPortfolio:
         )
 
         # 2. 목표 금액 계산
+        alpha_max_frac = float(getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5))
         if capital_frac is not None:
             target_amount = self.total_equity * float(capital_frac)
         elif strategy == 'ALPHA':
-            # Alpha 단일 슬롯: 남은 가용 자본 비율 (EMA 0개면 1.0, EMA 1개면 0.5)
-            slot_ratio = max(0.0, 1.0 - (ema_count * 0.5))
+            # Alpha 슬롯: 잔여 가용자본과 ALPHA_MAX_CAPITAL_FRAC(기본 0.5) 중 작은 값 적용
+            available = max(0.0, 1.0 - self._get_used_capital_frac())
+            slot_ratio = min(available, alpha_max_frac)
             target_amount = self.total_equity * slot_ratio
         else:
             target_amount = self.total_equity / self.MAX_SLOTS
@@ -650,20 +661,14 @@ class RealPortfolio:
             return 0
             
         # 1. 캡 미적용 시 원본 목표 금액 및 수량
+        alpha_max_frac = float(getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5))
         if capital_frac is not None:
             uncapped_target = self.total_equity * float(capital_frac)
         elif strategy == 'ALPHA':
-            has_alpha = any(
-                p.get('strategy') == 'ALPHA' or p.get('strategy_name') == 'ALPHA'
-                for p in self.positions.values()
-            )
-            ema_count = sum(
-                1 for p in self.positions.values()
-                if p.get('strategy') != 'ALPHA' and p.get('strategy_name') != 'ALPHA'
-            )
-            if has_alpha or ema_count >= self.MAX_SLOTS:
+            if not self.has_open_slot(strategy='ALPHA'):
                 return 0
-            slot_ratio = max(0.0, 1.0 - (ema_count * 0.5))
+            available = max(0.0, 1.0 - self._get_used_capital_frac())
+            slot_ratio = min(available, alpha_max_frac)
             uncapped_target = self.total_equity * slot_ratio
         else:
             uncapped_target = self.total_equity / max(1, self.MAX_SLOTS)
@@ -757,8 +762,9 @@ class RealPortfolio:
                 'is_manual': False,
                 'alpha_id': fill.get('alpha_id', ''),
                 'time_cut_minutes': fill.get('time_cut_minutes', fill.get('max_hold_min', getattr(Config, 'ALPHA_TIME_CUT_MINUTES', 45) if strat_name == 'ALPHA' else 0)),
-                'tp_pct': fill.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.035) if strat_name == 'ALPHA' else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)),
+                'tp_pct': fill.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.040) if strat_name == 'ALPHA' else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)),
                 'sl_pct': fill.get('sl_pct', getattr(Config, 'ALPHA_SL_PCT', -0.10) if strat_name == 'ALPHA' else -0.10),
+                'capital_frac': fill.get('capital_frac', getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5) if strat_name == 'ALPHA' else (1.0 / max(1, self.MAX_SLOTS))),
                 'exchange': fill.get('exchange', 'NASD')
             }
             
