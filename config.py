@@ -135,9 +135,10 @@ class Config(metaclass=ConfigMeta):
     # ------------------------------------------
     ENABLE_ALPHA_STRATEGY = os.getenv("ENABLE_ALPHA_STRATEGY", "True").lower() in ("true", "1", "yes")
     ALPHA_TRADING_MODE = os.getenv("ALPHA_TRADING_MODE", "LIVE").strip()  # "PAPER"(가상/로그만) | "LIVE"(실계좌 주문)
-    ALPHA_TP_PCT = float(os.getenv("ALPHA_TP_PCT", 0.035))                 # 익절 +3.5%
+    ALPHA_TP_PCT = float(os.getenv("ALPHA_TP_PCT", 0.040))                 # 익절 +4.0% (2026-12-09 151일 MFE/MAE S4 확정)
     ALPHA_SL_PCT = float(os.getenv("ALPHA_SL_PCT", -0.10))                 # 손절 -10.0%
     ALPHA_TIME_CUT_MINUTES = int(os.getenv("ALPHA_TIME_CUT_MINUTES", 45))  # 타임컷 45분
+    ALPHA_MAX_CAPITAL_FRAC = float(os.getenv("ALPHA_MAX_CAPITAL_FRAC", 0.5))  # Alpha 1회 최대 투입 비중 0.5 (EMA와 대칭 50:50 슬롯)
     ENABLE_ALPHA02 = os.getenv("ENABLE_ALPHA02", "True").lower() in ("true", "1", "yes")  # [2026-10-17 활성화] Alpha 02 실전 활성화 (기본 True)
 
     # 🛡️ [2026-10-16 감사 반영] Alpha 전략 4대 핵심 진입 필터 (Top 3 Surge, 4일 웜업 EMA50 지지/기울기, $1~$5 가격대)

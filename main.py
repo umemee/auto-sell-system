@@ -105,8 +105,9 @@ def save_state(ban_list, active_candidates, loss_blacklist=None, daily_realized_
                     'target_price': p_data.get('target_price', 0.0),
                     'entry_time': str(p_data.get('entry_time', '')),
                     'time_cut_minutes': p_data.get('time_cut_minutes', p_data.get('max_hold_min', 45)),
-                    'tp_pct': p_data.get('tp_pct', 0.035),
-                    'sl_pct': p_data.get('sl_pct', -0.10)
+                    'tp_pct': p_data.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.040)),
+                    'sl_pct': p_data.get('sl_pct', -0.10),
+                    'capital_frac': p_data.get('capital_frac', getattr(Config, 'ALPHA_MAX_CAPITAL_FRAC', 0.5) if p_data.get('strategy') == 'ALPHA' else 0.5)
                 }
 
         trade_date = get_trade_date_key()
@@ -585,7 +586,7 @@ def main():
                         # 🛡️ [목표가 복원 폴백] 메타데이터 유실 대비 설정값 기반 자동 복원
                         if not pos.get('target_price') or pos.get('target_price', 0) <= 0:
                             entry_p_rec = pos.get('entry_price', real_time_price)
-                            tp_pct_rec = getattr(Config, 'ALPHA_TP_PCT', 0.035) if is_alpha_pos else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
+                            tp_pct_rec = getattr(Config, 'ALPHA_TP_PCT', 0.040) if is_alpha_pos else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
                             pos['target_price'] = round_price(entry_p_rec * (1.0 + tp_pct_rec))
                             pos['tp_pct'] = tp_pct_rec
                             logger.info(f"🔄 [{ticker}] 목표가 메타데이터 복원 완료: ${pos['target_price']:.4f} (평단: ${entry_p_rec:.4f})")
@@ -606,7 +607,7 @@ def main():
                             trade_pnl = (real_time_price - entry_p) / entry_p if entry_p > 0 else -0.01
 
                             # 🛡️ [작업 E-5 / O-3 소프트웨어 익절 폴백] 실전 목표가 도달 시 execute_sell로 위임 (이중 취소 제거)
-                            if not is_paper_mode and (reason in ['TAKE_PROFIT', 'TARGET_PROFIT_0.035']):
+                            if not is_paper_mode and (reason == 'TAKE_PROFIT' or str(reason).startswith('TARGET_PROFIT')):
                                 logger.info(f"🎯 [소프트웨어 익절 가동] {ticker} 현재가(${real_time_price:.4f}) >= 목표가 도달 -> 즉시 매도 집행")
 
                             result = order_manager.execute_sell(portfolio, ticker, reason, price=real_time_price)
@@ -657,7 +658,7 @@ def main():
                         w_qty = w_pos.get('qty', 0)
                         w_entry = w_pos.get('entry_price', 0.0)
                         w_is_alpha = (w_pos.get('strategy') == 'ALPHA' or w_pos.get('strategy_name') == 'ALPHA')
-                        w_tp_pct = w_pos.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.035) if w_is_alpha else getattr(Config, 'TARGET_PROFIT_PCT', 0.07))
+                        w_tp_pct = w_pos.get('tp_pct', getattr(Config, 'ALPHA_TP_PCT', 0.040) if w_is_alpha else getattr(Config, 'TARGET_PROFIT_PCT', 0.07))
                         w_tgt = w_pos.get('target_price') or round_price(w_entry * (1.0 + w_tp_pct))
                         w_exch = w_pos.get('exchange', 'NASD')
 
@@ -947,12 +948,12 @@ def main():
                 
                 strat_name = pos_info.get('strategy_name', pos_info.get('strategy', 'EMA'))
                 is_alpha_sold = (strat_name == 'ALPHA')
-                default_tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.035) if is_alpha_sold else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
+                default_tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.040) if is_alpha_sold else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
                 sell_p = pos_info.get('target_price', 0.0)
                 if sell_p <= 0:
                     sell_p = round_price(entry_p * (1.0 + default_tp_pct)) if entry_p > 0 else 0.0
                 
-                exit_reason = 'TARGET_PROFIT_0.035' if is_alpha_sold else 'TAKE_PROFIT'
+                exit_reason = f'TARGET_PROFIT_{default_tp_pct:.3f}' if is_alpha_sold else 'TAKE_PROFIT'
                 
                 if qty > 0 and entry_p > 0 and sell_p > 0:
                     record = portfolio.register_realized_sale(
@@ -1189,8 +1190,8 @@ def main():
                                                 logger.error(f"❌ [EMA Pre-Order] {sym} 익절 주문 최종 실패: {last_err}")
                                                 bot.send_message(format_pre_order_ack_message(sym, target_price=tgt_p, is_success=False, err_msg="HTS에서 확인 필요"))
                                 else:
-                                    # ALPHA: +3.5% 지정가 사전 주문 전송 및 동적 타임컷 등록
-                                    alpha_tp = getattr(Config, 'ALPHA_TP_PCT', 0.035)
+                                    # ALPHA: +4.0% 지정가 사전 주문 전송 및 동적 타임컷 등록 (2026-12-09 S4)
+                                    alpha_tp = getattr(Config, 'ALPHA_TP_PCT', 0.040)
                                     tgt_p = round_price(buy_p * (1.0 + alpha_tp))
                                     time_cut = sig.get('time_cut_minutes', sig.get('max_hold_min', getattr(Config, 'ALPHA_TIME_CUT_MINUTES', 45)))
                                     alpha_lbl = sig.get('alpha_id', 'ALPHA')
