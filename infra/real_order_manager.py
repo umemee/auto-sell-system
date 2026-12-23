@@ -514,7 +514,20 @@ class RealOrderManager:
                     self.logger.warning(f"⚠️ [{reason}] {ticker} 트레일링 매도 #{attempt} 거부/실패 ({err_m}) -> 0.2초 후 재시도")
                     time.sleep(0.2)
             elif reason == "FORCE_EOD_EXIT":
-                order_price = round_price(price * 0.95) if price > 0 else 0
+                effective_price = price if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0 else 0.0
+                if effective_price <= 0:
+                    try:
+                        fetched_p = self.kis.get_current_price(ticker, exchange=pos_exch)
+                        if isinstance(fetched_p, (int, float)) and not isinstance(fetched_p, bool) and fetched_p > 0:
+                            effective_price = float(fetched_p)
+                    except Exception:
+                        pass
+                if effective_price <= 0:
+                    fallback_p = position.get('current_price') or entry_price or 0.0
+                    if isinstance(fallback_p, (int, float)) and not isinstance(fallback_p, bool) and fallback_p > 0:
+                        effective_price = float(fallback_p)
+
+                order_price = round_price(effective_price * 0.95) if effective_price > 0 else 0
                 self.logger.info(f"⏰ [{reason}] 장마감 긴급 매도 ({pos_exch}): {ticker} (가격: {order_price}, 수량: {qty})")
                 resp = None
                 start_t = time.time()
@@ -526,7 +539,7 @@ class RealOrderManager:
                         side="SELL",
                         qty=qty,
                         price=order_price,
-                        order_type="00",
+                        order_type="00" if order_price > 0 else "MARKET",
                         exchange=pos_exch
                     )
                     if resp and resp.get('rt_cd') == '0':
@@ -814,45 +827,85 @@ class RealOrderManager:
 
         if resp and resp.get('rt_cd') == '0':
             output_dict = resp.get('output', {}) if isinstance(resp.get('output'), dict) else {}
-            realized_pnl = output_dict.get('realized_pnl', (order_price - entry_price) * qty)
-            return_pct = output_dict.get('return_pct', ((order_price - entry_price) / entry_price * 100.0 if entry_price > 0 else 0.0))
-            
+
+            def _valid_pos_num(val):
+                return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
+
+            has_explicit_fill = _valid_pos_num(output_dict.get('fill_price'))
+            est_sell_price = (
+                float(output_dict['fill_price']) if has_explicit_fill
+                else (
+                    float(output_dict['order_price']) if _valid_pos_num(output_dict.get('order_price'))
+                    else (
+                        float(order_price) if _valid_pos_num(order_price)
+                        else (
+                            float(position['current_price']) if _valid_pos_num(position.get('current_price'))
+                            else (float(entry_price) if _valid_pos_num(entry_price) else 0.0)
+                        )
+                    )
+                )
+            )
+            final_fill_p = est_sell_price
+            used_ccnl_fill = False
+
             if self.is_paper or is_alpha_paper:
+                realized_pnl = output_dict.get('realized_pnl', (final_fill_p - entry_price) * qty)
+                return_pct = output_dict.get('return_pct', ((final_fill_p - entry_price) / entry_price * 100.0 if entry_price > 0 else 0.0))
                 # 🛡️ 페이퍼 모드: 손익 누적 및 매도 대금 가상 잔고에 반영
                 portfolio.register_realized_sale(
                     ticker=ticker,
                     qty=qty,
-                    sell_price=order_price,
+                    sell_price=final_fill_p,
                     entry_price=entry_price,
                     reason=reason
                 )
                 portfolio.update_position({
                     'ticker': ticker,
                     'qty': qty,
-                    'price': order_price,
+                    'price': final_fill_p,
                     'type': 'SELL',
                     'time': datetime.datetime.now()
                 })
             else:
+                # [작업 2] 1.5초 대기 + 최대 3회 재조회 잔고 확인 (체결내역 전파 대기 겸용)
+                net_proceeds_est = (est_sell_price * qty) * (1.0 - 0.001)
+                if hasattr(portfolio, 'confirm_post_sell_balance'):
+                    portfolio.confirm_post_sell_balance(old_balance=old_balance, net_proceeds=net_proceeds_est)
+
+                # [실체결단가 동기화] output에 fill_price가 없으면 KIS 주문체결내역(TTTS3035R)에서 실제 체결단가 조회
+                if not has_explicit_fill and hasattr(self.kis, 'get_order_execution'):
+                    try:
+                        exec_info = self.kis.get_order_execution(
+                            ticker,
+                            odno=output_dict.get('ODNO'),
+                            side="SELL"
+                        )
+                        if isinstance(exec_info, dict) and _valid_pos_num(exec_info.get('fill_price')):
+                            final_fill_p = float(exec_info['fill_price'])
+                            used_ccnl_fill = True
+                            self.logger.info(
+                                f"🎯 [{ticker}] KIS 실체결단가 동기화 완료: ${final_fill_p:.4f} "
+                                f"(기존 추정가: ${est_sell_price:.4f}, ODNO: {output_dict.get('ODNO')})"
+                            )
+                    except Exception as exec_err:
+                        self.logger.warning(f"⚠️ [{ticker}] KIS 체결단가 조회 예외 (추정가 유지): {exec_err}")
+
+                realized_pnl = output_dict.get('realized_pnl', (final_fill_p - entry_price) * qty)
+                return_pct = output_dict.get('return_pct', ((final_fill_p - entry_price) / entry_price * 100.0 if entry_price > 0 else 0.0))
+
                 # [체결기준 손익 즉시 반영] 실현손익 및 D+2 미결제 매도대금 등록
                 portfolio.register_realized_sale(
                     ticker=ticker,
                     qty=qty,
-                    sell_price=order_price,
+                    sell_price=final_fill_p,
                     entry_price=entry_price,
                     reason=reason
                 )
                 # 포트폴리오에서 즉시 제거 (재진입 방지 쿨다운은 main.py에서 처리)
                 portfolio.close_position(ticker)
-
-                # [작업 2] 1.5초 대기 + 최대 3회 재조회 잔고 확인
-                net_proceeds = (order_price * qty) * (1.0 - 0.001)
-                if hasattr(portfolio, 'confirm_post_sell_balance'):
-                    portfolio.confirm_post_sell_balance(old_balance=old_balance, net_proceeds=net_proceeds)
             
             # [작업 4-3] 표준 청산 메시지 포맷팅
-            final_fill_p = output_dict.get('fill_price') or order_price
-            is_fill_price = ('fill_price' in output_dict)
+            is_fill_price = (has_explicit_fill or used_ccnl_fill)
             is_win = (realized_pnl >= 0)
             from infra.utils import format_exit_message
             eff_cash = portfolio.get_effective_balance() if hasattr(portfolio, 'get_effective_balance') else portfolio.balance

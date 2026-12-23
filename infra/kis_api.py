@@ -6,6 +6,7 @@ import json
 import pandas as pd
 import time
 import datetime
+import pytz
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -17,7 +18,7 @@ root_dir = os.path.dirname(current_dir)
 sys.path.append(root_dir)                                
 
 from config import Config
-from infra.utils import get_logger, log_api_call
+from infra.utils import get_logger, log_api_call, round_price
 
 class KisApi:
     """
@@ -43,6 +44,8 @@ class KisApi:
         }
         self._last_selected_cash = None
         self.last_buyable_cash_raw = {}
+        self.last_spread_cache = {}
+        self.last_sell_market_price = 0.0
         
         # [Smart Retry] 세션 설정 (HTTP 연결 풀링 및 재시도)
         # requests.get을 매번 새로 만드는 것보다 Session을 쓰면 훨씬 빠르고 안정적입니다.
@@ -450,6 +453,47 @@ class KisApi:
         return self.place_order_final(self._get_order_exch(exchange), symbol, "BUY", qty, agressive_price, ord_dvsn="00")
         
 
+    def _log_apbk0066_diagnostic(self, symbol, side, qty, final_price, ord_dvsn, try_exch, tr_id, body, data, t_req_start_kst, t_req_end_kst, req_duration_ms):
+        """
+        [APBK0066 정밀 진단 로그]
+        해외주식 매수 주문 거절(거래정지종목) 시 원인 분석을 위한 최소 진단 정보 수집
+        - API 키, 시크릿, 계좌번호 등 비밀값 철저 마스킹
+        - 추가 API 호출 없이 기존 메모리 캐시 및 응답 정보만 활용
+        """
+        masked_body = dict(body)
+        if "CANO" in masked_body and masked_body["CANO"]:
+            masked_body["CANO"] = f"****{str(masked_body['CANO'])[-4:]}"
+        if "ACNT_PRDT_CD" in masked_body and masked_body["ACNT_PRDT_CD"]:
+            masked_body["ACNT_PRDT_CD"] = "**"
+
+        spread_info = self.last_spread_cache.get(symbol)
+        if spread_info:
+            spread_desc = (
+                f"기록시각(KST)={spread_info.get('timestamp_kst')}, "
+                f"거래소={spread_info.get('exchange')}, "
+                f"매도1호가=${spread_info.get('ask')} (잔량:{spread_info.get('ask_vol')}), "
+                f"매수1호가=${spread_info.get('bid')} (잔량:{spread_info.get('bid_vol')})"
+            )
+        else:
+            spread_desc = "주문 전 호가 캐시 데이터 없음 (get_market_spread 미호출 또는 수신 실패)"
+
+        rt_cd = data.get('rt_cd', '')
+        msg_cd = data.get('msg_cd', '')
+        msg1 = data.get('msg1', '')
+
+        diag_lines = [
+            f"🚨 [APBK0066 거래정지 거절 진단]",
+            f"  1. 주문 기본정보: 시각(KST)={t_req_end_kst} | 종목={symbol} | 거래소={try_exch} | 방향={side} | 구분={ord_dvsn} | 수량={qty}주 | 가격=${final_price}",
+            f"  2. 전송 파라미터(마스킹): TR={tr_id} | Body={masked_body}",
+            f"  3. KIS 응답 코드/메시지: rt_cd={rt_cd} | msg_cd={msg_cd} | msg1={msg1} | 원응답={data}",
+            f"  4. 요청 소요시간: 시작={t_req_start_kst} | 종료={t_req_end_kst} | 소요={req_duration_ms}ms",
+            f"  5. 주문 전 호가 스냅샷: {spread_desc}",
+            f"  6. 거래정지 조회 API 현황: 프로젝트 내 CTPF1702R 거래정지 상세 조회 기능 미구현 (API 호출량 제한 준수로 추가 조회 미실시)",
+            f"  7. 주문번호 및 미체결 상태: ODNO=None (원장 미등록) | 미체결/체결 확인=미실시 (주문 거부로 원장에 미접수됨)",
+            f"  8. 진단 데이터 제한 및 미확인 사유: 증권사 응답 메시지만으로는 LULD 서킷브레이커, ECN 정지, 장외 일시중지, 브로커 내부 규제 여부 판별 불가 (KIS 응답 사유 상세 필드 부재)"
+        ]
+        self.logger.warning("\n".join(diag_lines))
+
     @log_api_call("주문 전송")
     def place_order_final(self, exchange, symbol, side, qty, price, ord_dvsn="00"):
         """
@@ -500,13 +544,23 @@ class KisApi:
             
             while attempt < max_attempts:
                 attempt += 1
+                masked_body = dict(body)
+                if "CANO" in masked_body and masked_body["CANO"]:
+                    masked_body["CANO"] = f"****{str(masked_body['CANO'])[-4:]}"
+                if "ACNT_PRDT_CD" in masked_body and masked_body["ACNT_PRDT_CD"]:
+                    masked_body["ACNT_PRDT_CD"] = "**"
                 self.logger.info(
                     f"📤 [KIS 주문 요청 전송] TR={tr_id} | 거래소={try_exch} | 종목={symbol} | "
-                    f"구분={side} | 수량={qty}주 | 가격=${final_price} | dvsn={ord_dvsn} | Body={body}"
+                    f"구분={side} | 수량={qty}주 | 가격=${final_price} | dvsn={ord_dvsn} | Body={masked_body}"
                 )
                 
                 try:
+                    t_req_start = time.time()
+                    t_req_start_kst = datetime.datetime.now(pytz.timezone("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
                     res = requests.post(f"{self.base_url}{path}", headers=self.headers, json=body, timeout=10)
+                    t_req_end = time.time()
+                    t_req_end_kst = datetime.datetime.now(pytz.timezone("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                    req_duration_ms = round((t_req_end - t_req_start) * 1000, 2)
                     data = res.json()
                     
                     if data.get('rt_cd') == '0':
@@ -551,6 +605,13 @@ class KisApi:
                         break
                     
                     # 🚨 [안전 가드 3] 그 외 비즈니스 거부(예수금 부족, 호가 이탈 등): 타 거래소 시도 무의미 -> 즉시 종료
+                    if code == 'APBK0066':
+                        self._log_apbk0066_diagnostic(
+                            symbol=symbol, side=side, qty=qty, final_price=final_price,
+                            ord_dvsn=ord_dvsn, try_exch=try_exch, tr_id=tr_id, body=body,
+                            data=data, t_req_start_kst=t_req_start_kst, t_req_end_kst=t_req_end_kst,
+                            req_duration_ms=req_duration_ms
+                        )
                     self.logger.warning(
                         f"⚠️ [KIS 주문 거부] ({try_exch}): {msg} (Code: {code}) | 원응답: {data} -> 즉시 종료"
                     )
@@ -593,14 +654,16 @@ class KisApi:
         
         final_price = 0.0
         if current_price and current_price > 0:
-            final_price = current_price * 0.97 
+            final_price = round_price(current_price * 0.97)
         elif price_hint and price_hint > 0:
             self.logger.warning(f"⚠️ 시세 조회 실패 -> 장부가(${price_hint}) 기준 -3% 주문")
-            final_price = price_hint * 0.97
+            final_price = round_price(price_hint * 0.97)
         else:
             self.logger.error(f"🚨 [매도 불가] 가격 정보 없음")
-            return None 
+            self.last_sell_market_price = 0.0
+            return None
 
+        self.last_sell_market_price = final_price
         # [수정] exchange에 맞는 거래소 코드로 주문 전송
         return self.place_order_final(self._get_order_exch(exchange), symbol, "SELL", qty, final_price)
 
@@ -613,9 +676,13 @@ class KisApi:
             f"order_type={order_type}, 전달된 거래소={exchange}"
         )
         odno = None
+        sent_price = float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0 else 0.0
         if side == "SELL":
             if order_type == "MARKET" or not price or price <= 0:
+                self.last_sell_market_price = 0.0
                 odno = self.sell_market(ticker, qty, exchange=exchange)
+                if getattr(self, 'last_sell_market_price', 0.0) > 0:
+                    sent_price = float(self.last_sell_market_price)
             else:
                 odno = self.place_order_final(self._get_order_exch(exchange), ticker, "SELL", qty, price, ord_dvsn="00")
         
@@ -628,10 +695,105 @@ class KisApi:
 
         success_exch = getattr(self, 'last_order_exchange', self._get_order_exch(exchange))
         if odno:
-            return {'rt_cd': '0', 'msg1': '주문 전송 성공', 'output': {'ODNO': odno, 'exchange': success_exch}}
+            output_payload = {'ODNO': odno, 'exchange': success_exch}
+            if sent_price > 0:
+                output_payload['order_price'] = sent_price
+            return {'rt_cd': '0', 'msg1': '주문 전송 성공', 'output': output_payload}
         else:
             err_detail = getattr(self, 'last_error_msg', '거부됨')
             return {'rt_cd': '1', 'msg1': f'주문 전송 실패 ({err_detail})'}
+
+    def get_order_execution(self, symbol, odno=None, side=None, trade_date_et=None):
+        """
+        [공식 규격서: TTTS3035R 해외주식 주문체결내역]
+        특정 종목/주문번호의 실제 체결 단가(ft_ccld_unpr3) 및 체결 수량 조회.
+        - 체결 내역이 아직 없거나 조회 실패 시 None 반환
+        """
+        path = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+        if not trade_date_et:
+            trade_date_et = datetime.datetime.now(pytz.timezone('America/New_York')).strftime("%Y%m%d")
+
+        is_vts = "vts" in str(getattr(self, 'base_url', '')).lower()
+        side_code = "01" if side == "SELL" else ("02" if side == "BUY" else "00")
+
+        params = {
+            "CANO": Config.CANO,
+            "ACNT_PRDT_CD": Config.ACNT_PRDT_CD,
+            "PDNO": "" if is_vts else symbol,
+            "ORD_STRT_DT": trade_date_et,
+            "ORD_END_DT": trade_date_et,
+            "SLL_BUY_DVSN": "00" if is_vts else side_code,
+            "CCLD_NCCS_DVSN": "00" if is_vts else "01",
+            "OVRS_EXCG_CD": "" if is_vts else "%",
+            "SORT_SQN": "DS",
+            "ORD_DT": "",
+            "ORD_GNO_BRNO": "",
+            "ODNO": "",
+            "CTX_AREA_NK200": "",
+            "CTX_AREA_FK200": ""
+        }
+
+        data = self._fetch_with_retry(path, params, "TTTS3035R", timeout=5)
+        if not data:
+            return None
+
+        rows = data.get('output')
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        target_odno = str(odno).strip().lstrip('0') if odno else None
+        matched_rows = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            item_sym = str(item.get('pdno', '')).strip()
+            if symbol and item_sym and item_sym != symbol:
+                continue
+            if side_code != "00":
+                item_side = str(item.get('sll_buy_dvsn_cd', '')).strip()
+                if item_side and item_side != side_code:
+                    continue
+            ccld_qty = self._safe_float(item.get('ft_ccld_qty'))
+            ccld_price = self._safe_float(item.get('ft_ccld_unpr3'))
+            if ccld_qty <= 0 or ccld_price <= 0:
+                continue
+            item_odno = str(item.get('odno', '')).strip()
+            if target_odno and item_odno.lstrip('0') != target_odno:
+                continue
+            matched_rows.append(item)
+
+        if not matched_rows:
+            return None
+
+        if target_odno:
+            total_qty = sum(self._safe_float(r.get('ft_ccld_qty')) for r in matched_rows)
+            total_amt = sum(self._safe_float(r.get('ft_ccld_qty')) * self._safe_float(r.get('ft_ccld_unpr3')) for r in matched_rows)
+            avg_price = (total_amt / total_qty) if total_qty > 0 else self._safe_float(matched_rows[0].get('ft_ccld_unpr3'))
+            return {
+                'odno': str(matched_rows[0].get('odno', '')),
+                'fill_price': float(avg_price),
+                'fill_qty': int(total_qty),
+                'fill_amt': float(total_amt),
+                'order_time': str(matched_rows[0].get('ord_tmd', ''))
+            }
+
+        matched_rows.sort(
+            key=lambda r: (str(r.get('ord_dt', '')), str(r.get('ord_tmd', '')), str(r.get('odno', ''))),
+            reverse=True
+        )
+        latest = matched_rows[0]
+        qty_val = self._safe_float(latest.get('ft_ccld_qty'))
+        price_val = self._safe_float(latest.get('ft_ccld_unpr3'))
+        amt_val = self._safe_float(latest.get('ft_ccld_amt3')) or (qty_val * price_val)
+        return {
+            'odno': str(latest.get('odno', '')),
+            'fill_price': float(price_val),
+            'fill_qty': int(qty_val),
+            'fill_amt': float(amt_val),
+            'order_time': str(latest.get('ord_tmd', ''))
+        }
         
         # -------------------------------------------------------------
     # [신규 추가] 데이터 정합성 및 유동성 검증 (공식 문서 기반)
@@ -708,6 +870,16 @@ class KisApi:
             ask_vol = self._safe_float(hoga_data.get('vask1'))
             bid_vol = self._safe_float(hoga_data.get('vbid1'))
             
+            now_kst = datetime.datetime.now(pytz.timezone("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            self.last_spread_cache[symbol] = {
+                "timestamp_kst": now_kst,
+                "exchange": exchange,
+                "ask": ask,
+                "bid": bid,
+                "ask_vol": ask_vol,
+                "bid_vol": bid_vol
+            }
+
             if ask <= 0 and bid <= 0:
                 self.logger.debug(f"⚠️ [{symbol}] 호가 데이터 0 수신 (정규장 외 시간 또는 유동성 부재)")
 

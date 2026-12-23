@@ -2,6 +2,7 @@
 import time
 import logging
 from config import Config
+from infra.utils import get_logger
 import datetime
 import pytz
 
@@ -13,7 +14,7 @@ class RealPortfolio:
     """
 
     def __init__(self, kis_api):
-        self.logger = logging.getLogger("RealPortfolio")
+        self.logger = get_logger("RealPortfolio")
         self.kis = kis_api
 
         # 🚨 페이퍼 트레이딩 모드 여부
@@ -392,7 +393,7 @@ class RealPortfolio:
         self.ban_list.clear()
         self.logger.info("🔄 [RealPortfolio] 일일 실현손익 및 미결제대금 초기화 완료")
 
-    def validate_and_apply_state(self, saved_date: str, daily_pnl: float, unsettled: float, saved_seed: float = 0.0, session_start_equity: float = 0.0, bot_managed_tickers: list = None) -> bool:
+    def validate_and_apply_state(self, saved_date: str, daily_pnl: float, unsettled: float, saved_seed: float = 0.0, session_start_equity: float = 0.0, bot_managed_tickers: list = None, closed_trades_today: list = None) -> bool:
         """
         [지시 1-2 & 작업 2 안전장치] system_state.json 로드 시, 저장된 trade_date가 현재 거래일 키와 다르면
         어제 손익 및 미결제 대금을 복원하지 않고 즉시 daily_reset()을 호출합니다.
@@ -415,6 +416,8 @@ class RealPortfolio:
             self.session_start_equity = float(session_start_equity)
         if bot_managed_tickers:
             self.bot_managed_tickers.update(bot_managed_tickers)
+        if closed_trades_today and isinstance(closed_trades_today, list):
+            self.closed_trades_today = list(closed_trades_today)
         self.logger.info(
             f"🔄 [당일 상태 복원] 거래일: {saved_date} | 손익: ${self.daily_realized_pnl:+,.2f} | "
             f"미결제: ${self.unsettled_sell_amount:,.2f} | 시작시드: ${self.initial_seed_today:,.2f} | "
@@ -841,6 +844,8 @@ class RealPortfolio:
             len(self.positions) == 0 and 
             getattr(self, 'daily_realized_pnl', 0.0) == 0.0):
             self.initial_seed_today = self.balance
+            if getattr(self, 'session_start_equity', 0.0) <= 0.0:
+                self.session_start_equity = self.total_equity if getattr(self, 'total_equity', 0.0) > 0 else self.balance
             self.logger.info(f"🌱 [RealPortfolio] 당일 시작 기준 예수금 고정: ${self.initial_seed_today:,.2f}")
 
     # [신규 추가] 외부(main.py)에서 호출할 잔고 강제 동기화 함수

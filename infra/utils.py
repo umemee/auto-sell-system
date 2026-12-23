@@ -171,6 +171,13 @@ def format_est_seed(seed: float, pnl: float) -> str:
 # 💬 [작업 4] 표준 텔레그램 메시지 포맷팅 함수군
 # =========================================================================
 
+def _format_usd_price(val: float) -> str:
+    """$1.00 이상은 소수점 2자리, $1.00 미만은 SEC Rule 612 규격 4자리로 포맷팅"""
+    v = float(val)
+    if 0 < abs(v) < 1.0:
+        return f"${v:.4f}"
+    return f"${v:.2f}"
+
 def format_buy_fill_message(
     strategy: str,
     ticker: str,
@@ -204,8 +211,8 @@ def format_buy_fill_message(
 
     lines = [
         f"🟢 [매수] {ticker} ({strat_clean}){paper_tag}",
-        f"• 체결: {qty:,}주 × ${price:.2f} (${total_amt:,.2f})",
-        f"• 목표: ${tgt_p:.2f} (+{target_pct:.1f}%) | 익절 주문 등록 완료",
+        f"• 체결: {qty:,}주 × {_format_usd_price(price)} (${total_amt:,.2f})",
+        f"• 목표: {_format_usd_price(tgt_p)} (+{target_pct:.1f}%) | 익절 주문 등록 완료",
         f"• 잔여 현금: ${rem_cash:,.2f}"
     ]
     return "\n".join(lines)
@@ -285,7 +292,7 @@ def format_exit_message(
 
     lines = [
         f"{header_icon} {ticker} ({reason_kr}){paper_tag}",
-        f"• 가격: ${entry_price:.2f} ➔ ${exit_p:.2f} ({ret_pct:+.2f}%)",
+        f"• 가격: {_format_usd_price(entry_price)} ➔ {_format_usd_price(exit_p)} ({ret_pct:+.2f}%)",
         f"• 실현 손익: {trade_pnl_str}",
         f"• 계좌: 총자산 ${total_equity:,.2f} (오늘 누적 {daily_pnl_str})"
     ]
