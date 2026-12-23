@@ -45,18 +45,20 @@ def save_state(ban_list, active_candidates, loss_blacklist=None, daily_realized_
         session_start_equity = 0.0
         eod_summary_sent_date = ""
         bot_managed_tickers = []
+        closed_trades_today = None
         if portfolio is not None:
             initial_seed_today = getattr(portfolio, 'initial_seed_today', 0.0)
             session_start_equity = getattr(portfolio, 'session_start_equity', 0.0)
             eod_summary_sent_date = getattr(portfolio, 'eod_summary_sent_date', "")
             bot_managed_tickers = list(getattr(portfolio, 'bot_managed_tickers', set()))
+            closed_trades_today = list(getattr(portfolio, 'closed_trades_today', []))
             if daily_realized_pnl is None:
                 daily_realized_pnl = getattr(portfolio, 'daily_realized_pnl', 0.0)
             if unsettled_sell_amount is None:
                 unsettled_sell_amount = getattr(portfolio, 'unsettled_sell_amount', 0.0)
 
         # 손익/미결제금/시드가 명시되지 않은 경우 기존 파일의 당일 값 보존
-        if daily_realized_pnl is None or unsettled_sell_amount is None or initial_seed_today is None:
+        if daily_realized_pnl is None or unsettled_sell_amount is None or initial_seed_today is None or closed_trades_today is None:
             if os.path.exists(STATE_FILE):
                 try:
                     with open(STATE_FILE, "r") as f_prev:
@@ -75,6 +77,8 @@ def save_state(ban_list, active_candidates, loss_blacklist=None, daily_realized_
                                 eod_summary_sent_date = old_s.get("eod_summary_sent_date", "")
                             if not bot_managed_tickers:
                                 bot_managed_tickers = old_s.get("bot_managed_tickers", [])
+                            if closed_trades_today is None:
+                                closed_trades_today = old_s.get("closed_trades_today", [])
                 except Exception:
                     pass
         if daily_realized_pnl is None:
@@ -83,6 +87,8 @@ def save_state(ban_list, active_candidates, loss_blacklist=None, daily_realized_
             unsettled_sell_amount = 0.0
         if initial_seed_today is None:
             initial_seed_today = 0.0
+        if closed_trades_today is None:
+            closed_trades_today = []
 
         candidates_data = {}
         if isinstance(active_candidates, dict):
@@ -122,6 +128,7 @@ def save_state(ban_list, active_candidates, loss_blacklist=None, daily_realized_
             "session_start_equity": float(session_start_equity),
             "eod_summary_sent_date": str(eod_summary_sent_date),
             "bot_managed_tickers": bot_managed_tickers,
+            "closed_trades_today": closed_trades_today,
             "trade_date": trade_date
         }
         
@@ -175,6 +182,21 @@ def load_state():
     except Exception as e:
         logger.error(f"⚠️ 상태 로드 실패: {e}")
         return set(), {}, set(), 0.0, 0.0, {}, None, 0.0, 0.0, "", []
+
+def load_closed_trades():
+    """당일 거래일 키와 일치하는 closed_trades_today 목록만 안전하게 로드"""
+    if not os.path.exists(STATE_FILE):
+        return []
+    try:
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+        if state.get("trade_date") == get_trade_date_key():
+            trades = state.get("closed_trades_today", [])
+            if isinstance(trades, list):
+                return trades
+    except Exception:
+        pass
+    return []
 
 def merge_candle_dfs(old_df, new_df, max_len=1200):
     """
@@ -390,16 +412,20 @@ def main():
         risk_filter.loss_blacklist.update(loaded_loss)
         
         # [지시 1-2 & 작업 2 안전장치] 거래일 일치 여부 검증 후 상태 반영 (불일치 시 daily_reset 자동 수행)
+        loaded_closed_trades = load_closed_trades()
         if hasattr(portfolio, 'validate_and_apply_state'):
             portfolio.validate_and_apply_state(
                 saved_date, loaded_daily_pnl, loaded_unsettled, loaded_seed,
                 session_start_equity=loaded_start_equity,
-                bot_managed_tickers=loaded_bot_managed
+                bot_managed_tickers=loaded_bot_managed,
+                closed_trades_today=loaded_closed_trades
             )
         else:
             portfolio.daily_realized_pnl = loaded_daily_pnl
             portfolio.unsettled_sell_amount = loaded_unsettled
             portfolio.initial_seed_today = loaded_seed
+            if loaded_closed_trades:
+                portfolio.closed_trades_today = loaded_closed_trades
 
         if loaded_eod_sent_date:
             portfolio.eod_summary_sent_date = loaded_eod_sent_date
@@ -452,6 +478,12 @@ def main():
             for p in portfolio.positions.values()
         )
         portfolio.total_equity = portfolio.balance + current_val
+        if (getattr(portfolio, 'session_start_equity', 0.0) <= 0.0 and
+            len(portfolio.positions) == 0 and
+            getattr(portfolio, 'daily_realized_pnl', 0.0) == 0.0 and
+            portfolio.total_equity > 0):
+            portfolio.session_start_equity = portfolio.total_equity
+            logger.info(f"🌱 [Startup Latch] 세션 시작 총자산 래치 고정: ${portfolio.session_start_equity:,.2f}")
         
         if isinstance(loaded_candidates, (set, list)):
              active_candidates = {sym: datetime.datetime.now(pytz.timezone('Asia/Seoul')).strftime("%Y-%m-%d %H:%M:%S") for sym in loaded_candidates}
@@ -809,6 +841,32 @@ def main():
                 
                 time.sleep(30)
                 continue
+
+            # =========================================================
+            # 📅 [Daily Reset] 거래일 변경 체크 (프리마켓 래치보다 먼저 실행해 래치 초기화 방지)
+            # =========================================================
+            new_date_str = get_trade_date_key(now)
+            if new_date_str != current_date_str:
+                logger.info(f"📅 [New Trading Day] 거래일 변경 감지: {current_date_str} -> {new_date_str}")
+                portfolio.daily_reset()    # 👈 [추가] 일일 실현손익 및 미결제대금 리셋
+                strategy.daily_reset()     # 👈 [추가] 일별 세션 상태(banned_tickers 등) 초기화
+                if alpha_strategy:
+                    alpha_strategy.daily_reset() # 👈 [지시 9] 알파 전략 일별 세션 상태 초기화
+                risk_filter.reset_daily()  # 👈 [추가] 일일 리스크 필터 리셋
+                if virtual_combined_engine:
+                    virtual_combined_engine.daily_reset()
+                active_candidates.clear()
+                candle_cache.clear()
+                candle_exporter.reset_session()
+                if hasattr(listener, 'notified_stocks'):
+                    listener.notified_stocks.clear()
+                if hasattr(listener, 'detected_candidate_meta'):
+                    listener.detected_candidate_meta.clear()
+                alpha_entry_heartbeat_sent = False  # 👈 익일 Alpha 매매 개시 하트비트 플래그 리셋
+                ema_entry_heartbeat_sent = False    # 👈 익일 EMA 매매 개시 하트비트 플래그 리셋
+                save_state(portfolio.ban_list, active_candidates, risk_filter.loss_blacklist, portfolio=portfolio)
+                logger.info("✨ [Reset] 금일 감시 종목 및 밴 리스트 초기화 완료")
+                current_date_str = new_date_str
             
             if was_sleeping:
                 cur_k_pre = now.astimezone(tz_kst).strftime('%H:%M')
@@ -838,7 +896,22 @@ def main():
                 if portfolio.positions:
                     bot.send_message(f"🚨 [장 마감] 강제 청산 실행")
                     for ticker in list(portfolio.positions.keys()):
-                        order_manager.execute_sell(portfolio, ticker, "FORCE_EOD_EXIT", price=0)
+                        pos = portfolio.positions.get(ticker, {})
+                        pos_exch = pos.get('exchange', 'NAS')
+                        eod_price = 0.0
+                        try:
+                            cur_p = kis.get_current_price(ticker, exchange=pos_exch)
+                            if isinstance(cur_p, (int, float)) and not isinstance(cur_p, bool) and cur_p > 0:
+                                eod_price = float(cur_p)
+                        except Exception:
+                            pass
+                        if eod_price <= 0:
+                            fallback_p = pos.get('current_price') or pos.get('entry_price', 0.0)
+                            if isinstance(fallback_p, (int, float)) and not isinstance(fallback_p, bool) and fallback_p > 0:
+                                eod_price = float(fallback_p)
+                        res_eod = order_manager.execute_sell(portfolio, ticker, "FORCE_EOD_EXIT", price=eod_price)
+                        if isinstance(res_eod, dict) and res_eod.get('msg'):
+                            bot.send_message(res_eod['msg'])
                         time.sleep(0.2)
 
                 if virtual_combined_engine:
@@ -864,6 +937,8 @@ def main():
                     l_cnt = sum(1 for t in closed_list if t.get('pnl', 0) <= 0)
                     acct_pnl = getattr(portfolio, 'session_realized_pnl', getattr(portfolio, 'daily_realized_pnl', 0.0))
                     start_eq = getattr(portfolio, 'session_start_equity', 0.0)
+                    if not isinstance(start_eq, (int, float)) or isinstance(start_eq, bool) or start_eq <= 0:
+                        start_eq = getattr(portfolio, 'initial_seed_today', 0.0)
                     sess_ret_pct = ((portfolio.total_equity - start_eq) / start_eq * 100.0) if start_eq > 0 else 0.0
                     file_cnt = getattr(portfolio, 'last_exported_candle_count', len(active_candidates))
                     eod_msg = format_eod_summary_message(
@@ -904,32 +979,6 @@ def main():
                 last_heartbeat_time = time.time()
 
             # =========================================================
-            # 📅 [Daily Reset] 거래일 변경 체크
-            # =========================================================
-            new_date_str = get_trade_date_key(now)
-            if new_date_str != current_date_str:
-                logger.info(f"📅 [New Trading Day] 거래일 변경 감지: {current_date_str} -> {new_date_str}")
-                portfolio.daily_reset()    # 👈 [추가] 일일 실현손익 및 미결제대금 리셋
-                strategy.daily_reset()     # 👈 [추가] 일별 세션 상태(banned_tickers 등) 초기화
-                if alpha_strategy:
-                    alpha_strategy.daily_reset() # 👈 [지시 9] 알파 전략 일별 세션 상태 초기화
-                risk_filter.reset_daily()  # 👈 [추가] 일일 리스크 필터 리셋
-                if virtual_combined_engine:
-                    virtual_combined_engine.daily_reset()
-                active_candidates.clear()
-                candle_cache.clear()
-                candle_exporter.reset_session()
-                if hasattr(listener, 'notified_stocks'):
-                    listener.notified_stocks.clear()
-                if hasattr(listener, 'detected_candidate_meta'):
-                    listener.detected_candidate_meta.clear()
-                alpha_entry_heartbeat_sent = False  # 👈 익일 Alpha 매매 개시 하트비트 플래그 리셋
-                ema_entry_heartbeat_sent = False    # 👈 익일 EMA 매매 개시 하트비트 플래그 리셋
-                save_state(portfolio.ban_list, active_candidates, risk_filter.loss_blacklist, portfolio=portfolio)
-                logger.info("✨ [Reset] 금일 감시 종목 및 밴 리스트 초기화 완료")
-                current_date_str = new_date_str
-
-            # =========================================================
             # 🧠 [Logic] 매매 로직 시작 (매 분 1회 실행)
             # =========================================================
             prev_holdings = set(portfolio.positions.keys())
@@ -949,7 +998,19 @@ def main():
                 strat_name = pos_info.get('strategy_name', pos_info.get('strategy', 'EMA'))
                 is_alpha_sold = (strat_name == 'ALPHA')
                 default_tp_pct = getattr(Config, 'ALPHA_TP_PCT', 0.040) if is_alpha_sold else getattr(Config, 'TARGET_PROFIT_PCT', 0.07)
-                sell_p = pos_info.get('target_price', 0.0)
+                sell_p = 0.0
+                if hasattr(kis, 'get_order_execution'):
+                    try:
+                        exec_info = kis.get_order_execution(ticker, side="SELL")
+                        if (isinstance(exec_info, dict) and
+                            isinstance(exec_info.get('fill_price'), (int, float)) and
+                            not isinstance(exec_info.get('fill_price'), bool) and
+                            exec_info['fill_price'] > 0):
+                            sell_p = float(exec_info['fill_price'])
+                    except Exception:
+                        pass
+                if sell_p <= 0:
+                    sell_p = pos_info.get('target_price', 0.0)
                 if sell_p <= 0:
                     sell_p = round_price(entry_p * (1.0 + default_tp_pct)) if entry_p > 0 else 0.0
                 
@@ -1385,11 +1446,22 @@ def main():
 
             # ---------------------------------------------------------
             # 🧪 [VirtualTrack] 감시 외 보유 가상 포지션 청산 조건 추적
+            # (실전 매수/청산 시 active_candidates/candle_cache에서 제거되어도 가상 포지션 캔들은 계속 추적)
             # ---------------------------------------------------------
             if virtual_combined_engine and virtual_combined_engine.positions:
                 for v_sym in list(virtual_combined_engine.positions.keys()):
-                    if v_sym not in targets_to_check and v_sym in candle_cache:
-                        v_df = candle_cache[v_sym].get('df')
+                    if v_sym not in target_dfs:
+                        v_df = None
+                        if v_sym in candle_cache:
+                            v_df = candle_cache[v_sym].get('df')
+                        if v_df is None or v_df.empty:
+                            try:
+                                v_exch = virtual_combined_engine.positions.get(v_sym, {}).get('exchange') or "NAS"
+                                fetched_v = kis.get_minute_candles(v_exch, v_sym, limit=60)
+                                if fetched_v is not None and not fetched_v.empty:
+                                    v_df = fetched_v
+                            except Exception as vf_err:
+                                logger.warning(f"⚠️ [VirtualEngine Candle Fetch Error] {v_sym}: {vf_err}")
                         if v_df is not None and not v_df.empty:
                             try:
                                 virtual_combined_engine.on_candle(v_sym, v_df, now_time=now)
