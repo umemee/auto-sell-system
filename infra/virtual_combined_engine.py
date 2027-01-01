@@ -436,6 +436,403 @@ class AlphaLiveAdapter:
         return None
 
 
+class S5MfiDivShadowTracker:
+    """
+    [S5 Shadow Tracker — TV31_5m_MFI_BullDiv]
+    실전 S4(EMA/ALPHA) 및 기존 VirtualCombinedEngine(balance/positions/paper_trades_*.csv)에
+    어떠한 간섭도 주지 않고 독립적으로 동작하는 그림자(관찰 전용) 추적기.
+
+    목적 (2027-01-04 ~ Forward 검증):
+    1) 완성 5분봉 MFI(14) 상승 다이버전스(left=3, right=1, MFI<40, 양봉 확정) 신호 포착
+    2) 신호 시점 실측 KIS 1호가 Bid/Ask/Spread% 및 Spread 3.0% / Price Guard +1.0% 통과 여부 기록
+    3) 엄격 지정가(low < signal_close, +0.2%) 및 시장가(실측 Ask 우선) 가상 청산(TP+5%/SL-10%/60m/EOD) 비교
+    """
+
+    def __init__(
+        self,
+        kis_api=None,
+        log_dir: Optional[Path] = None,
+        mfi_len: int = 14,
+        pivot_left: int = 3,
+        pivot_right: int = 1,
+        osc_max: float = 40.0,
+        tp_pct: float = 0.05,
+        sl_pct: float = 0.10,
+        max_hold_min: int = 60,
+        min_dv_1m: float = 15000.0,
+    ):
+        self.kis = kis_api
+        self.logger = get_logger("S5Shadow")
+        self.mfi_len = int(mfi_len)
+        self.pivot_left = int(pivot_left)
+        self.pivot_right = int(pivot_right)
+        self.osc_max = float(osc_max)
+        self.tp_pct = float(tp_pct)
+        self.sl_pct = float(sl_pct)
+        self.max_hold_min = int(max_hold_min)
+        self.min_dv_1m = float(min_dv_1m)
+
+        self.log_dir = log_dir or (Path(__file__).resolve().parent.parent / "logs" / "paper")
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.summary_csv = self.log_dir / "s5_mfi_div_shadow.csv"
+
+        self.positions: Dict[str, Dict[str, Any]] = {}
+        self.fired_today: set = set()
+        self.seen_tickers_today: set = set()
+        self.last_eval_bar: Dict[str, str] = {}
+
+    def daily_reset(self):
+        self.positions.clear()
+        self.fired_today.clear()
+        self.seen_tickers_today.clear()
+        self.last_eval_bar.clear()
+
+    def all_open_tickers(self) -> List[str]:
+        return list(self.positions.keys())
+
+    @staticmethod
+    def _calc_mfi_np(hlc3: np.ndarray, vol: np.ndarray, length: int) -> np.ndarray:
+        n = len(hlc3)
+        raw = hlc3 * vol
+        pos = np.zeros(n, dtype=np.float64)
+        neg = np.zeros(n, dtype=np.float64)
+        for idx in range(1, n):
+            if hlc3[idx] > hlc3[idx - 1]:
+                pos[idx] = raw[idx]
+            elif hlc3[idx] < hlc3[idx - 1]:
+                neg[idx] = raw[idx]
+        sp = pd.Series(pos).rolling(length).sum().to_numpy(dtype=np.float64)
+        sn = pd.Series(neg).rolling(length).sum().to_numpy(dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out = np.where(sn == 0.0, np.where(sp == 0.0, 50.0, 100.0), 100.0 - 100.0 / (1.0 + sp / sn))
+        return out
+
+    @staticmethod
+    def _to_et(now_time: datetime.datetime) -> datetime.datetime:
+        et_tz = pytz.timezone("US/Eastern")
+        if hasattr(now_time, "tzinfo") and now_time.tzinfo is not None:
+            return now_time.astimezone(et_tz)
+        return et_tz.localize(now_time)
+
+    def _get_today_completed_1m(self, df: pd.DataFrame, now_et: datetime.datetime) -> pd.DataFrame:
+        out = AlphaLiveAdapter()._get_completed_df(df, now_et=now_et)
+        if out.empty:
+            return out
+        today_num = now_et.strftime("%Y%m%d")
+        if "_date_num" in out.columns:
+            out = out[out["_date_num"] == today_num].copy()
+        if out.empty or not all(col in out.columns for col in ("open", "high", "low", "close", "volume")):
+            return pd.DataFrame()
+        out = out[out["_hm"] >= 0].sort_values("_hm").reset_index(drop=True)
+        return out
+
+    def _build_5m_bars(self, df1: pd.DataFrame) -> pd.DataFrame:
+        b = df1.copy()
+        b["_bucket"] = ((b["_hm"] // 100) * 60 + (b["_hm"] % 100)) // 5
+        grp = b.groupby("_bucket", sort=True).agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+            end_hm=("_hm", "last"),
+            bar_count=("_hm", "count"),
+        ).reset_index()
+        return grp
+
+    def _write_row(self, row: Dict[str, Any]):
+        date_code = str(row.get("date", "")).replace("-", "")
+        daily_csv = self.log_dir / f"s5_mfi_div_shadow_{date_code}.csv" if date_code else None
+        fieldnames = [
+            "date", "ticker", "signal_time_et", "signal_close", "dv_1m", "captures_so_far",
+            "bid_price", "ask_price", "spread_pct", "ask_gap_pct",
+            "would_pass_spread_3pct", "would_pass_price_guard_1pct",
+            "mfi_prev", "mfi_curr", "piv_low_prev", "piv_low_curr",
+            "lim_filled", "lim_entry_price", "lim_exit_time_et", "lim_exit_price", "lim_exit_reason", "lim_ret_net_pct",
+            "mkt_entry_price", "mkt_exit_time_et", "mkt_exit_price", "mkt_exit_reason", "mkt_ret_net_pct",
+            "hold_min",
+        ]
+        targets = [self.summary_csv] + ([daily_csv] if daily_csv is not None else [])
+        for tf in targets:
+            exists = tf.exists()
+            try:
+                with open(tf, "a", newline="", encoding="utf-8") as fp:
+                    writer = csv.DictWriter(fp, fieldnames=fieldnames)
+                    if not exists:
+                        writer.writeheader()
+                    writer.writerow({k: row.get(k, "") for k in fieldnames})
+            except Exception as err:
+                self.logger.error(f"⚠️ [S5Shadow Log Error] {err}")
+
+    @staticmethod
+    def _eval_leg_exit(leg: Dict[str, Any], o: float, h: float, l: float, c: float, hm: int, now_et: datetime.datetime, tp_pct: float, sl_pct: float, max_hold_min: int):
+        if leg["closed"]:
+            return
+        ep = float(leg["entry_price"])
+        if ep <= 0:
+            return
+        sl_p = round_price(ep * (1.0 - sl_pct))
+        tp_p = round_price(ep * (1.0 + tp_pct))
+        # Pessimistic SL-first order
+        if l <= sl_p:
+            if o < sl_p:
+                xp = round_price(min(o, c) * 0.97)
+                rsn = "STOP_LOSS_GAP"
+            elif c < sl_p:
+                xp = round_price(c * 0.98)
+                rsn = "STOP_LOSS_SLIP"
+            else:
+                xp = round_price(sl_p * 0.99)
+                rsn = "STOP_LOSS"
+        elif h >= tp_p:
+            xp = tp_p
+            rsn = "TAKE_PROFIT"
+        elif max_hold_min > 0 and (now_et - leg["entry_et"]).total_seconds() / 60.0 >= max_hold_min:
+            xp = round_price(c * 0.99)
+            rsn = "TIME_CUT"
+        elif hm >= 1550:
+            xp = round_price(c * 0.99)
+            rsn = "FORCE_EOD_EXIT"
+        else:
+            return
+        leg["closed"] = True
+        leg["exit_price"] = xp
+        leg["exit_reason"] = rsn
+        leg["exit_time_et"] = now_et.strftime("%H:%M:%S")
+        leg["ret_net_pct"] = round((xp - ep) / ep * 100.0 - 0.20, 4)
+
+    def _finalize_if_done(self, ticker: str):
+        pos = self.positions.get(ticker)
+        if not pos:
+            return
+        lim_done = (not pos["lim_filled"]) or pos["lim"]["closed"]
+        mkt_done = pos["mkt"]["closed"]
+        if not (pos["lim_checked"] and lim_done and mkt_done):
+            return
+        hold_min = 0.0
+        if pos["mkt"].get("exit_time_et"):
+            try:
+                t_en = pos["mkt"]["entry_et"]
+                t_ex = pos["last_et"]
+                hold_min = round(max(0.0, (t_ex - t_en).total_seconds() / 60.0), 1)
+            except Exception:
+                hold_min = 0.0
+        row = {
+            "date": pos["date"],
+            "ticker": ticker,
+            "signal_time_et": pos["signal_time_et"],
+            "signal_close": round(pos["signal_close"], 4),
+            "dv_1m": round(pos["dv_1m"], 2),
+            "captures_so_far": int(pos.get("captures_so_far", 0)),
+            "bid_price": round(pos["bid_price"], 4) if pos["bid_price"] > 0 else "",
+            "ask_price": round(pos["ask_price"], 4) if pos["ask_price"] > 0 else "",
+            "spread_pct": round(pos["spread_pct"], 3) if pos["spread_pct"] >= 0 else "",
+            "ask_gap_pct": round(pos["ask_gap_pct"], 3) if pos["ask_price"] > 0 else "",
+            "would_pass_spread_3pct": pos["would_pass_spread_3pct"],
+            "would_pass_price_guard_1pct": pos["would_pass_price_guard_1pct"],
+            "mfi_prev": round(pos["mfi_prev"], 2),
+            "mfi_curr": round(pos["mfi_curr"], 2),
+            "piv_low_prev": round(pos["piv_low_prev"], 4),
+            "piv_low_curr": round(pos["piv_low_curr"], 4),
+            "lim_filled": pos["lim_filled"],
+            "lim_entry_price": round(pos["lim"]["entry_price"], 4) if pos["lim_filled"] else "",
+            "lim_exit_time_et": pos["lim"].get("exit_time_et", "") if pos["lim_filled"] else "",
+            "lim_exit_price": round(pos["lim"]["exit_price"], 4) if (pos["lim_filled"] and pos["lim"].get("exit_price")) else "",
+            "lim_exit_reason": pos["lim"].get("exit_reason", "MISSED_FILL") if pos["lim_filled"] else "MISSED_FILL",
+            "lim_ret_net_pct": pos["lim"].get("ret_net_pct", "") if pos["lim_filled"] else "",
+            "mkt_entry_price": round(pos["mkt"]["entry_price"], 4),
+            "mkt_exit_time_et": pos["mkt"].get("exit_time_et", ""),
+            "mkt_exit_price": round(pos["mkt"]["exit_price"], 4) if pos["mkt"].get("exit_price") else "",
+            "mkt_exit_reason": pos["mkt"].get("exit_reason", ""),
+            "mkt_ret_net_pct": pos["mkt"].get("ret_net_pct", ""),
+            "hold_min": hold_min,
+        }
+        self._write_row(row)
+        self.logger.info(
+            f"👁️ [S5 SHADOW CLOSED] {ticker} | Spr={row['spread_pct']}% | "
+            f"LIM={'Y' if row['lim_filled'] else 'N'}({row['lim_ret_net_pct']}%) | "
+            f"MKT({row['mkt_ret_net_pct']}%, {row['mkt_exit_reason']})"
+        )
+        del self.positions[ticker]
+
+    def force_eod_exit(self, now_time: datetime.datetime):
+        if not self.positions:
+            return
+        now_et = self._to_et(now_time)
+        for ticker in list(self.positions.keys()):
+            pos = self.positions[ticker]
+            cp = float(pos.get("last_price", pos["signal_close"]))
+            pos["last_et"] = now_et
+            if not pos["lim_checked"]:
+                pos["lim_checked"] = True
+                pos["lim_filled"] = False
+            for leg_name in ("lim", "mkt"):
+                leg = pos[leg_name]
+                if leg_name == "lim" and not pos["lim_filled"]:
+                    continue
+                if not leg["closed"] and leg["entry_price"] > 0:
+                    xp = round_price(cp * 0.99)
+                    leg["closed"] = True
+                    leg["exit_price"] = xp
+                    leg["exit_reason"] = "FORCE_EOD_EXIT"
+                    leg["exit_time_et"] = now_et.strftime("%H:%M:%S")
+                    leg["ret_net_pct"] = round((xp - leg["entry_price"]) / leg["entry_price"] * 100.0 - 0.20, 4)
+            self._finalize_if_done(ticker)
+
+    def _capture_live_spread(self, ticker: str, exchange: str, signal_close: float) -> Dict[str, Any]:
+        bid = ask = 0.0
+        spread_pct = -1.0
+        ask_gap_pct = 0.0
+        if self.kis is not None:
+            try:
+                sp = self.kis.get_market_spread(ticker, exchange=exchange)
+                if sp and len(sp) >= 2:
+                    ask = float(sp[0] or 0.0)
+                    bid = float(sp[1] or 0.0)
+                    if bid > 0 and ask >= bid:
+                        spread_pct = (ask - bid) / bid * 100.0
+                    if ask > 0 and signal_close > 0:
+                        ask_gap_pct = (ask - signal_close) / signal_close * 100.0
+            except Exception as err:
+                self.logger.warning(f"⚠️ [S5Shadow Spread Error] {ticker}: {err}")
+        pass_spr = (spread_pct >= 0 and spread_pct <= 3.0) if spread_pct >= 0 else ""
+        pass_pg = (ask_gap_pct <= 1.0) if ask > 0 else ""
+        return {
+            "bid": bid, "ask": ask, "spread_pct": spread_pct, "ask_gap_pct": ask_gap_pct,
+            "pass_spr": pass_spr, "pass_pg": pass_pg,
+        }
+
+    def on_candle(self, ticker: str, df: pd.DataFrame, now_time: datetime.datetime, exchange: str = "NAS"):
+        now_et = self._to_et(now_time)
+        self.seen_tickers_today.add(ticker)
+        df1 = self._get_today_completed_1m(df, now_et)
+        if df1.empty:
+            return
+        last_row = df1.iloc[-1]
+        last_hm = int(last_row["_hm"])
+        date_str = now_et.strftime("%Y-%m-%d")
+        bar_key = f"{date_str}_{last_hm:04d}"
+        if self.last_eval_bar.get(ticker) == bar_key:
+            return
+        self.last_eval_bar[ticker] = bar_key
+
+        lo1, hi1, op1, cl1 = float(last_row["low"]), float(last_row["high"]), float(last_row["open"]), float(last_row["close"])
+        vol1 = float(last_row["volume"])
+        dv_1m = ((hi1 + lo1 + cl1) / 3.0) * vol1
+
+        # 1) Update open shadow position (check strict limit fill on first bar after signal, then exits)
+        if ticker in self.positions:
+            pos = self.positions[ticker]
+            pos["last_price"] = cl1
+            pos["last_et"] = now_et
+            if not pos["lim_checked"]:
+                pos["lim_checked"] = True
+                if lo1 < pos["signal_close"]:
+                    pos["lim_filled"] = True
+                    pos["lim"]["entry_price"] = round_price(min(op1, pos["signal_close"]) * 1.002)
+                    pos["lim"]["entry_et"] = now_et
+            else:
+                if pos["lim_filled"]:
+                    self._eval_leg_exit(pos["lim"], op1, hi1, lo1, cl1, last_hm, now_et, self.tp_pct, self.sl_pct, self.max_hold_min)
+            self._eval_leg_exit(pos["mkt"], op1, hi1, lo1, cl1, last_hm, now_et, self.tp_pct, self.sl_pct, self.max_hold_min)
+            self._finalize_if_done(ticker)
+            return
+
+        # 2) Entry check (only once per ticker per day, strictly at 5m bar completion: minute % 5 == 4)
+        if ticker in self.fired_today:
+            return
+        if (last_hm % 100) % 5 != 4:
+            return
+        # Next entry minute window check (ET 08:00 ~ 15:15, excluding 09:15 ~ 09:30)
+        next_min_total = (last_hm // 100) * 60 + (last_hm % 100) + 1
+        nhm = (next_min_total // 60) * 100 + (next_min_total % 60)
+        if nhm < 800 or (915 <= nhm <= 930) or nhm >= 1515:
+            return
+        # Universe, price band ($5-$10 blocked), liquidity floor, F1 5m crash filter
+        if not (1.0 <= cl1 <= 20.0) or (5.0 <= cl1 < 10.0):
+            return
+        if dv_1m < self.min_dv_1m:
+            return
+        if len(df1) >= 6:
+            c_prev5 = float(df1.iloc[-6]["close"])
+            if c_prev5 > 0 and (cl1 - c_prev5) / c_prev5 <= -0.04:
+                return
+
+        b5 = self._build_5m_bars(df1)
+        if len(b5) < self.mfi_len + self.pivot_left + 3:
+            return
+        o5 = b5["open"].to_numpy(dtype=np.float64)
+        h5 = b5["high"].to_numpy(dtype=np.float64)
+        l5 = b5["low"].to_numpy(dtype=np.float64)
+        c5 = b5["close"].to_numpy(dtype=np.float64)
+        v5 = b5["volume"].to_numpy(dtype=np.float64)
+        mfi5 = self._calc_mfi_np((h5 + l5 + c5) / 3.0, v5, self.mfi_len)
+
+        k = len(c5) - 1
+        # Must be green confirming 5m bar
+        if c5[k] <= o5[k]:
+            return
+        # Causal scan of confirmed pivot lows strictly up to k (p <= k - right)
+        p_check = k - self.pivot_right
+        if p_check < self.pivot_left + 2 or np.isnan(mfi5[p_check]):
+            return
+        win_cur = l5[p_check - self.pivot_left : p_check + self.pivot_right + 1]
+        if l5[p_check] > float(np.min(win_cur)):
+            return
+        # Find most recent prior confirmed pivot low
+        prev_piv = None
+        for p in range(p_check - 1, self.pivot_left + 1, -1):
+            if np.isnan(mfi5[p]):
+                continue
+            win_p = l5[p - self.pivot_left : p + self.pivot_right + 1]
+            if l5[p] <= float(np.min(win_p)):
+                prev_piv = (p, float(l5[p]), float(mfi5[p]))
+                break
+        if prev_piv is None:
+            return
+        pp, pl, po = prev_piv
+        gap_bars = p_check - pp
+        if not (self.pivot_left + 1 <= gap_bars <= 35):
+            return
+        if not (l5[p_check] < pl and mfi5[p_check] > po and mfi5[p_check] < self.osc_max):
+            return
+
+        # Triggered! Capture live Bid/Ask/Spread snapshot immediately (shadow only, no real order)
+        sp_info = self._capture_live_spread(ticker, exchange, cl1)
+        mkt_ep = round_price(sp_info["ask"] * 1.001) if sp_info["ask"] > 0 else round_price(cl1 * 1.005)
+        captures_so_far = len(self.seen_tickers_today)
+        self.fired_today.add(ticker)
+        self.positions[ticker] = {
+            "date": date_str,
+            "exchange": exchange,
+            "signal_time_et": f"{last_hm // 100:02d}:{last_hm % 100:02d}:00",
+            "signal_close": cl1,
+            "last_price": cl1,
+            "last_et": now_et,
+            "dv_1m": dv_1m,
+            "captures_so_far": captures_so_far,
+            "bid_price": sp_info["bid"],
+            "ask_price": sp_info["ask"],
+            "spread_pct": sp_info["spread_pct"],
+            "ask_gap_pct": sp_info["ask_gap_pct"],
+            "would_pass_spread_3pct": sp_info["pass_spr"],
+            "would_pass_price_guard_1pct": sp_info["pass_pg"],
+            "mfi_prev": po,
+            "mfi_curr": float(mfi5[p_check]),
+            "piv_low_prev": pl,
+            "piv_low_curr": float(l5[p_check]),
+            "lim_checked": False,
+            "lim_filled": False,
+            "lim": {"entry_price": 0.0, "entry_et": now_et, "closed": False},
+            "mkt": {"entry_price": mkt_ep, "entry_et": now_et, "closed": False},
+        }
+        self.logger.info(
+            f"👁️ [S5 SHADOW SIGNAL] {ticker} | close=${cl1:.4f} dv=${dv_1m:,.0f} capCnt={captures_so_far} | "
+            f"MFI {po:.1f}->{mfi5[p_check]:.1f} | Bid=${sp_info['bid']:.4f} Ask=${sp_info['ask']:.4f} "
+            f"Spr={sp_info['spread_pct']:.2f}% (Pass3%={sp_info['pass_spr']}, PG1%={sp_info['pass_pg']})"
+        )
+
+
 class VirtualCombinedEngine:
     """
     [Virtual Combined Paper Engine]
@@ -468,9 +865,12 @@ class VirtualCombinedEngine:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.skipped_signals_file = self.log_dir / "skipped_signals.csv"
 
+        # 5. S5(TV31_5m_MFI_BullDiv) 그림자 관찰 추적기 (완전 격리: balance/positions/paper_trades 무간섭)
+        self.s5_tracker = S5MfiDivShadowTracker(kis_api=kis_api, log_dir=self.log_dir)
+
         self.logger.info(
             f"🧪 [VirtualCombinedEngine] 가상 결합 엔진 초기화 완료 | "
-            f"초기 시드: ${self.initial_capital:,.2f} | 공유자본풀: 1.0 (EMA: 0.5슬롯, Alpha: 전량스윕)"
+            f"초기 시드: ${self.initial_capital:,.2f} | 공유자본풀: 1.0 (EMA: 0.5슬롯, Alpha: 전량스윕) | S5 Shadow ON"
         )
 
     def daily_reset(self):
@@ -480,11 +880,21 @@ class VirtualCombinedEngine:
         self.daily_realized_pnl = 0.0
         self.strategy_ema.daily_reset()
         self.strategy_alpha.daily_reset()
+        if hasattr(self, "s5_tracker") and self.s5_tracker is not None:
+            try:
+                self.s5_tracker.daily_reset()
+            except Exception as s5_err:
+                self.logger.warning(f"⚠️ [S5Shadow Reset Error] {s5_err}")
         self.total_equity = self.balance
         self.logger.info("🔄 [VirtualCombinedEngine] 일일 자본 및 세션 상태 초기화 완료")
 
     def force_eod_exit(self, now_time: datetime.datetime):
         """[EOD Cutoff] 장 마감 강제 가상 청산"""
+        if hasattr(self, "s5_tracker") and self.s5_tracker is not None:
+            try:
+                self.s5_tracker.force_eod_exit(now_time)
+            except Exception as s5_err:
+                self.logger.warning(f"⚠️ [S5Shadow EOD Error] {s5_err}")
         if not self.positions:
             return
         self.logger.warning(f"⏰ [VirtualTrack EOD] 가상 포지션 {len(self.positions)}개 일괄 청산 실행")
@@ -620,6 +1030,13 @@ class VirtualCombinedEngine:
         """
         if df is None or df.empty or len(df) < 5:
             return
+
+        # 0. S5(TV31) 그림자 추적 (완전 독립, 실전/기존 VirtualTrack 상태 무간섭)
+        if hasattr(self, "s5_tracker") and self.s5_tracker is not None:
+            try:
+                self.s5_tracker.on_candle(ticker, df, now_time=now_time)
+            except Exception as s5_err:
+                self.logger.warning(f"⚠️ [S5Shadow Hook Error] {ticker}: {s5_err}")
 
         curr_bar = df.iloc[-1]
         curr_price = float(curr_bar['close'])
