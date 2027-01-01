@@ -445,8 +445,14 @@ class S5MfiDivShadowTracker:
     목적 (2027-01-04 ~ Forward 검증):
     1) 완성 5분봉 MFI(14) 상승 다이버전스(left=3, right=1, MFI<40, 양봉 확정) 신호 포착
     2) 신호 시점 실측 KIS 1호가 Bid/Ask/Spread% 및 Spread 3.0% / Price Guard +1.0% 통과 여부 기록
-    3) 엄격 지정가(low < signal_close, +0.2%) 및 시장가(실측 Ask 우선) 가상 청산(TP+5%/SL-10%/60m/EOD) 비교
+    3) 엄격 지정가(low < signal_close, +0.2%) 및 시장가(실측 Ask 우선) 가상 청산을
+       3개 청산 프로필(기준 5/10/60m + 비교 5/10/45m, 10/10/45m)로 병렬 기록
     """
+
+    COMPARE_VARIANTS = (
+        ("v5_10_45", 0.05, 0.10, 45),
+        ("v10_10_45", 0.10, 0.10, 45),
+    )
 
     def __init__(
         self,
@@ -552,6 +558,14 @@ class S5MfiDivShadowTracker:
             "mkt_entry_price", "mkt_exit_time_et", "mkt_exit_price", "mkt_exit_reason", "mkt_ret_net_pct",
             "hold_min",
         ]
+        for tag, _, _, _ in self.COMPARE_VARIANTS:
+            for side in ("lim", "mkt"):
+                fieldnames.extend([
+                    f"{side}_{tag}_exit_time_et",
+                    f"{side}_{tag}_exit_price",
+                    f"{side}_{tag}_exit_reason",
+                    f"{side}_{tag}_ret_net_pct",
+                ])
         targets = [self.summary_csv] + ([daily_csv] if daily_csv is not None else [])
         for tf in targets:
             exists = tf.exists()
@@ -607,7 +621,16 @@ class S5MfiDivShadowTracker:
             return
         lim_done = (not pos["lim_filled"]) or pos["lim"]["closed"]
         mkt_done = pos["mkt"]["closed"]
-        if not (pos["lim_checked"] and lim_done and mkt_done):
+        cmp_done = True
+        for tag, _, _, _ in self.COMPARE_VARIANTS:
+            cle = pos["compare"][tag]
+            if pos["lim_filled"] and not cle["lim"]["closed"]:
+                cmp_done = False
+                break
+            if not cle["mkt"]["closed"]:
+                cmp_done = False
+                break
+        if not (pos["lim_checked"] and lim_done and mkt_done and cmp_done):
             return
         hold_min = 0.0
         if pos["mkt"].get("exit_time_et"):
@@ -647,11 +670,28 @@ class S5MfiDivShadowTracker:
             "mkt_ret_net_pct": pos["mkt"].get("ret_net_pct", ""),
             "hold_min": hold_min,
         }
+        for tag, _, _, _ in self.COMPARE_VARIANTS:
+            cle = pos["compare"][tag]
+            if pos["lim_filled"]:
+                row[f"lim_{tag}_exit_time_et"] = cle["lim"].get("exit_time_et", "")
+                row[f"lim_{tag}_exit_price"] = round(cle["lim"]["exit_price"], 4) if cle["lim"].get("exit_price") else ""
+                row[f"lim_{tag}_exit_reason"] = cle["lim"].get("exit_reason", "")
+                row[f"lim_{tag}_ret_net_pct"] = cle["lim"].get("ret_net_pct", "")
+            else:
+                row[f"lim_{tag}_exit_time_et"] = ""
+                row[f"lim_{tag}_exit_price"] = ""
+                row[f"lim_{tag}_exit_reason"] = "MISSED_FILL"
+                row[f"lim_{tag}_ret_net_pct"] = ""
+            row[f"mkt_{tag}_exit_time_et"] = cle["mkt"].get("exit_time_et", "")
+            row[f"mkt_{tag}_exit_price"] = round(cle["mkt"]["exit_price"], 4) if cle["mkt"].get("exit_price") else ""
+            row[f"mkt_{tag}_exit_reason"] = cle["mkt"].get("exit_reason", "")
+            row[f"mkt_{tag}_ret_net_pct"] = cle["mkt"].get("ret_net_pct", "")
         self._write_row(row)
         self.logger.info(
             f"👁️ [S5 SHADOW CLOSED] {ticker} | Spr={row['spread_pct']}% | "
-            f"LIM={'Y' if row['lim_filled'] else 'N'}({row['lim_ret_net_pct']}%) | "
-            f"MKT({row['mkt_ret_net_pct']}%, {row['mkt_exit_reason']})"
+            f"5/10/60 L={row['lim_ret_net_pct']}% M={row['mkt_ret_net_pct']}% | "
+            f"5/10/45 L={row['lim_v5_10_45_ret_net_pct']}% M={row['mkt_v5_10_45_ret_net_pct']}% | "
+            f"10/10/45 L={row['lim_v10_10_45_ret_net_pct']}% M={row['mkt_v10_10_45_ret_net_pct']}%"
         )
         del self.positions[ticker]
 
@@ -666,8 +706,12 @@ class S5MfiDivShadowTracker:
             if not pos["lim_checked"]:
                 pos["lim_checked"] = True
                 pos["lim_filled"] = False
-            for leg_name in ("lim", "mkt"):
-                leg = pos[leg_name]
+            legs_to_close = [("lim", pos["lim"]), ("mkt", pos["mkt"])]
+            for tag, _, _, _ in self.COMPARE_VARIANTS:
+                cle = pos["compare"][tag]
+                legs_to_close.append(("lim", cle["lim"]))
+                legs_to_close.append(("mkt", cle["mkt"]))
+            for leg_name, leg in legs_to_close:
                 if leg_name == "lim" and not pos["lim_filled"]:
                     continue
                 if not leg["closed"] and leg["entry_price"] > 0:
@@ -728,13 +772,21 @@ class S5MfiDivShadowTracker:
             if not pos["lim_checked"]:
                 pos["lim_checked"] = True
                 if lo1 < pos["signal_close"]:
+                    lim_ep = round_price(min(op1, pos["signal_close"]) * 1.002)
                     pos["lim_filled"] = True
-                    pos["lim"]["entry_price"] = round_price(min(op1, pos["signal_close"]) * 1.002)
+                    pos["lim"]["entry_price"] = lim_ep
                     pos["lim"]["entry_et"] = now_et
+                    for tag, _, _, _ in self.COMPARE_VARIANTS:
+                        pos["compare"][tag]["lim"]["entry_price"] = lim_ep
+                        pos["compare"][tag]["lim"]["entry_et"] = now_et
             else:
                 if pos["lim_filled"]:
                     self._eval_leg_exit(pos["lim"], op1, hi1, lo1, cl1, last_hm, now_et, self.tp_pct, self.sl_pct, self.max_hold_min)
+                    for tag, v_tp, v_sl, v_mh in self.COMPARE_VARIANTS:
+                        self._eval_leg_exit(pos["compare"][tag]["lim"], op1, hi1, lo1, cl1, last_hm, now_et, v_tp, v_sl, v_mh)
             self._eval_leg_exit(pos["mkt"], op1, hi1, lo1, cl1, last_hm, now_et, self.tp_pct, self.sl_pct, self.max_hold_min)
+            for tag, v_tp, v_sl, v_mh in self.COMPARE_VARIANTS:
+                self._eval_leg_exit(pos["compare"][tag]["mkt"], op1, hi1, lo1, cl1, last_hm, now_et, v_tp, v_sl, v_mh)
             self._finalize_if_done(ticker)
             return
 
@@ -825,6 +877,13 @@ class S5MfiDivShadowTracker:
             "lim_filled": False,
             "lim": {"entry_price": 0.0, "entry_et": now_et, "closed": False},
             "mkt": {"entry_price": mkt_ep, "entry_et": now_et, "closed": False},
+            "compare": {
+                tag: {
+                    "lim": {"entry_price": 0.0, "entry_et": now_et, "closed": False},
+                    "mkt": {"entry_price": mkt_ep, "entry_et": now_et, "closed": False},
+                }
+                for tag, _, _, _ in self.COMPARE_VARIANTS
+            },
         }
         self.logger.info(
             f"👁️ [S5 SHADOW SIGNAL] {ticker} | close=${cl1:.4f} dv=${dv_1m:,.0f} capCnt={captures_so_far} | "
