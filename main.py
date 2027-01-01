@@ -242,9 +242,16 @@ def is_active_market_time():
         return False, f"주말 (Weekend) - KST: {now_kst.strftime('%H:%M')}"
 
     holidays = [
-        "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", 
-        "2026-05-25", "2026-06-19", "2026-07-03", "2026-09-07", 
-        "2026-11-26", "2026-12-25"
+        "2027-01-01",  # New Year's Day
+        "2027-01-18",  # Martin Luther King, Jr. Day
+        "2027-02-15",  # Presidents' Day
+        "2027-03-26",  # Good Friday
+        "2027-05-31",  # Memorial Day
+        "2027-06-18",  # Juneteenth (Observed)
+        "2027-07-05",  # Independence Day (Observed)
+        "2027-09-06",  # Labor Day
+        "2027-11-25",  # Thanksgiving Day
+        "2027-12-24",  # Christmas Day (Observed)
     ]
     if now_et.strftime("%Y-%m-%d") in holidays:
         return False, "미국 증시 휴장일 (Holiday)"
@@ -1448,15 +1455,25 @@ def main():
             # 🧪 [VirtualTrack] 감시 외 보유 가상 포지션 청산 조건 추적
             # (실전 매수/청산 시 active_candidates/candle_cache에서 제거되어도 가상 포지션 캔들은 계속 추적)
             # ---------------------------------------------------------
-            if virtual_combined_engine and virtual_combined_engine.positions:
-                for v_sym in list(virtual_combined_engine.positions.keys()):
+            s5_open_syms = (
+                virtual_combined_engine.s5_tracker.all_open_tickers()
+                if (virtual_combined_engine and hasattr(virtual_combined_engine, 's5_tracker'))
+                else []
+            )
+            v_tracked_syms = set(virtual_combined_engine.positions.keys()) | set(s5_open_syms) if virtual_combined_engine else set()
+            if virtual_combined_engine and v_tracked_syms:
+                for v_sym in list(v_tracked_syms):
                     if v_sym not in target_dfs:
                         v_df = None
                         if v_sym in candle_cache:
                             v_df = candle_cache[v_sym].get('df')
                         if v_df is None or v_df.empty:
                             try:
-                                v_exch = virtual_combined_engine.positions.get(v_sym, {}).get('exchange') or "NAS"
+                                v_exch = (
+                                    virtual_combined_engine.positions.get(v_sym, {}).get('exchange')
+                                    or (virtual_combined_engine.s5_tracker.positions.get(v_sym, {}).get('exchange') if hasattr(virtual_combined_engine, 's5_tracker') else None)
+                                    or "NAS"
+                                )
                                 fetched_v = kis.get_minute_candles(v_exch, v_sym, limit=60)
                                 if fetched_v is not None and not fetched_v.empty:
                                     v_df = fetched_v
